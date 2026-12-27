@@ -431,6 +431,18 @@ impl BlockBuilder for MpegTsSrtInputBuilder {
 
         let video_slots = Arc::new(Mutex::new(video_slots));
         let audio_slots = Arc::new(Mutex::new(audio_slots));
+        if decode {
+            let slots_for_query = video_slots.clone();
+            super::decode_chain::forward_autoplug_video_caps(&demux_element, move || {
+                let state = slots_for_query.lock().unwrap_or_else(|e| e.into_inner());
+                state.slots.iter().find_map(|slot| {
+                    if slot.target().is_some_and(|t| t.peer().is_some()) {
+                        return None;
+                    }
+                    slot.identity.upgrade()?.static_pad("src")?.peer()
+                })
+            });
+        }
         let removed_video_slots = video_slots.clone();
         let removed_audio_slots = audio_slots.clone();
         let added_pid_audio = pid_audio.clone();

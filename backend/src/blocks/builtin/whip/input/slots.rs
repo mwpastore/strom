@@ -442,6 +442,19 @@ pub fn build_whipserversrc(
                     })?;
 
                 prepare_idle_decodebin(&decodebin);
+                let tee_for_query = video_out_tee.downgrade();
+                crate::blocks::builtin::decode_chain::forward_autoplug_video_caps(
+                    &decodebin,
+                    move || {
+                        let tee = tee_for_query.upgrade()?;
+                        let has_linked_src = tee
+                            .iterate_src_pads()
+                            .into_iter()
+                            .flatten()
+                            .any(|p| p.is_linked());
+                        has_linked_src.then(|| tee.static_pad("sink")).flatten()
+                    },
+                );
                 decodebins_for_slot.push(SlotDecodebin {
                     element: decodebin.downgrade(),
                     restart_on_reuse: true,

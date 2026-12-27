@@ -47,6 +47,28 @@ workaround can go once we move past that version.
 
 ## Video
 
+### `vah264dec` inside `decodebin`: sticks to system memory instead of `memory:DMABuf`
+- **Seen on:** GStreamer 1.28.2, Intel iHD 26.4.4, Mesa 26.2.4, Intel Arc Pro B60 (Battlemage)
+  SR-IOV VF, `xe` kernel driver, Ubuntu 26.04.
+- **Symptom:** `vah264dec` autoplugged inside `decodebin` negotiates `video/x-raw, format=NV12`
+  (system memory) even when `decodebin` is linked to `glupload` (which takes `memory:DMABuf`),
+  whereas a direct `vah264dec ! identity ! queue ! glupload` pipeline negotiates zero-copy
+  `video/x-raw(memory:DMABuf), format=DMA_DRM, drm-format=NV12:0x0100000000000009`. Measured on
+  two 720p59.94 H.264 streams into a GL compositor: system-memory fallback added ~18.8 percentage
+  points of `rcs0` load, ~17.0 percentage points of `vecs1` load, and 0.41 CPU cores.
+- **Repro:** compare negotiated `vah264dec0:src` caps between
+  `gst-launch-1.0 -v videotestsrc num-buffers=10 ! video/x-raw,format=NV12,width=1280,height=720,framerate=60/1 ! x264enc key-int-max=5 ! video/x-h264,profile=high ! h264parse ! mpegtsmux ! decodebin ! identity ! queue ! glupload ! glcolorconvert ! 'video/x-raw(memory:GLMemory),format=RGBA,texture-target=2D' ! fakesink`
+  and the same with `vah264dec` directly in place of `mpegtsmux ! decodebin`.
+- **Hint:** observed in `GST_DEBUG=vah264dec:6`. `decodebin` runs `vah264dec`'s initial output
+  negotiation (`gst_va_base_dec_set_output_state`) before emitting `pad-added`, while its pad is
+  unlinked (`ANY`), so `vah264dec` falls back to system memory. When `pad-added` links to
+  `glupload` and sends `RECONFIGURE`, `gst_va_base_dec_negotiate` (`gstvabasedec.c:684`) logs
+  `"Input state hasn't changed, no need to (re-)open the decoder"` and skips re-querying peer caps.
+- **Tests:** `blocks::builtin::decode_chain::tests::autoplug_query_*` (Strom forwards progressive
+  video decoder `CAPS` queries through `decodebin`'s `autoplug-query` signal).
+- **Upstream:** not searched.
+- **Found in:** [Eyevinn/strom#1888](https://github.com/Eyevinn/strom/issues/1888)
+
 ### `videoscale`: borders are pink in YUV formats deeper than 8 bits
 - **Seen on:** GStreamer 1.28.8 (Windows MSI). Not seen on 1.26.10, but the trigger path
   was different there. 1.22 not checked.
