@@ -2,6 +2,7 @@
 //! element factories, their templates, and the elements built from them.
 
 use gstreamer as gst;
+use gstreamer::prelude::*;
 
 /// The caps feature that marks a buffer as living in GL memory.
 pub const GL_MEMORY_FEATURE: &str = "memory:GLMemory";
@@ -9,11 +10,24 @@ pub const GL_MEMORY_FEATURE: &str = "memory:GLMemory";
 /// The caps feature that marks a buffer as living in CUDA memory.
 pub const CUDA_MEMORY_FEATURE: &str = "memory:CUDAMemory";
 
+/// The caps feature that marks a buffer as living in VA-API memory.
+pub const VA_MEMORY_FEATURE: &str = "memory:VAMemory";
+
+/// The caps feature that marks a buffer as backed by a Linux DMA-BUF.
+pub const DMABUF_MEMORY_FEATURE: &str = "memory:DMABuf";
+
 /// The element that converts raw video in system memory between pixel formats.
 pub const VIDEO_CONVERT_FACTORY: &str = "videoconvert";
 
-/// The element that downloads GL memory to system memory.
+/// The element that downloads GL memory to system memory or exports it as DMABuf.
 pub const GL_DOWNLOAD_FACTORY: &str = "gldownload";
+
+/// The element that renders a GL texture into a freshly allocated output pool.
+pub const GL_SHADER_FACTORY: &str = "glshader";
+
+/// The VA-API post-processor that imports DMABuf zero-copy and converts into
+/// `memory:VAMemory` surfaces for VA-API and Intel QSV encoders.
+pub const VA_POSTPROC_FACTORY: &str = "vapostproc";
 
 /// The element that takes CUDA memory out to GL memory (CUDA-GL interop) or
 /// to system memory, whichever its consumer takes. Ships with the GStreamer
@@ -54,6 +68,18 @@ pub enum Adapter {
     /// in GL memory. `glcolorscale` takes RGBA only, so GL converts to it and
     /// back.
     GlScale,
+    /// `glshader ! gldownload ! capsfilter(AB24 DMABuf pref) ! vapostproc ! capsfilter(VAMemory)`:
+    /// bridges `memory:GLMemory` (RGBA) directly into `memory:VAMemory` via
+    /// zero-copy DMABuf export and VA post-processing (with an automatic
+    /// system-memory fallback on the DMABuf capsfilter when GL and VA do not
+    /// share a DMABuf-capable GPU, e.g. `llvmpipe`).
+    ///
+    /// The identity `glshader` in front of `gldownload` gives each branch its
+    /// own `GstGLDmaBufPool` allocation instead of sharing one across an
+    /// upstream `tee` (two `gldownload` elements exporting DMABuf behind the
+    /// same `tee` race on the shared pool buffer and segfault in GStreamer 1.28;
+    /// see `docs/UPSTREAM_NOTES.md`).
+    GlToVa,
     /// `cudaconvertscale`: scales and converts in CUDA memory.
     CudaScale,
     /// `d3d12convert`: scales and converts in D3D12 memory.
@@ -74,6 +100,7 @@ impl Adapter {
         match self {
             Adapter::VideoScale => "videoscale",
             Adapter::GlScale => "glcolorscale",
+            Adapter::GlToVa => VA_POSTPROC_FACTORY,
             Adapter::CudaScale => "cudaconvertscale",
             Adapter::D3d12Scale => "d3d12convert",
             Adapter::D3d11Scale => "d3d11convert",
@@ -90,6 +117,13 @@ impl Adapter {
     pub fn factories(self) -> &'static [&'static str] {
         match self {
             Adapter::GlScale => &["glcolorconvert", "glcolorscale", "glcolorconvert"],
+            Adapter::GlToVa => &[
+                GL_SHADER_FACTORY,
+                GL_DOWNLOAD_FACTORY,
+                "capsfilter",
+                VA_POSTPROC_FACTORY,
+                "capsfilter",
+            ],
             Adapter::GlDownload => &[GL_DOWNLOAD_FACTORY],
             Adapter::CudaDownload => &[CUDA_DOWNLOAD_FACTORY],
             Adapter::D3d12Download => &[D3D12_DOWNLOAD_FACTORY],
@@ -129,6 +163,7 @@ impl Adapter {
             Adapter::VideoConvert
             | Adapter::VideoScale
             | Adapter::GlScale
+            | Adapter::GlToVa
             | Adapter::CudaScale
             | Adapter::D3d12Scale
             | Adapter::D3d11Scale
@@ -141,6 +176,7 @@ impl Adapter {
     pub fn plugin(self) -> &'static str {
         match self {
             Adapter::GlDownload | Adapter::GlScale => "opengl",
+            Adapter::GlToVa => "va",
             Adapter::CudaDownload | Adapter::CudaScale => "nvcodec",
             Adapter::D3d12Download | Adapter::D3d12Scale => "d3d12",
             Adapter::D3d11Download | Adapter::D3d11Scale => "d3d11",
@@ -150,7 +186,7 @@ impl Adapter {
     }
 
     /// Every adapter. `sink_template` caches one template per entry.
-    pub const ALL: [Adapter; 11] = [
+    pub const ALL: [Adapter; 12] = [
         Adapter::GlDownload,
         Adapter::CudaDownload,
         Adapter::D3d12Download,
@@ -158,6 +194,7 @@ impl Adapter {
         Adapter::VideoConvert,
         Adapter::VideoScale,
         Adapter::GlScale,
+        Adapter::GlToVa,
         Adapter::CudaScale,
         Adapter::D3d12Scale,
         Adapter::D3d11Scale,
@@ -309,6 +346,102 @@ pub fn system_memory_pin(name_prefix: &str) -> Result<gst::Element, String> {
         .map_err(|e| format!("capsfilter could not be created: {}", e))
 }
 
+/// Extract the `AB24` / `AB24:<modifier>` entries (`RGBA` 8-bit) from
+/// `vapostproc`'s sink template DMABuf `drm-format` list, so `gldownload`
+/// prefers an exact 8-bit match over 10-bit `AR30` (which Mesa lists earlier
+/// in `eglQueryDmaBufFormatsEXT`) without hardcoding vendor-specific DRM
+/// modifiers.
+pub(crate) fn ab24_dmabuf_formats_from_template(template: &gst::CapsRef) -> Vec<String> {
+    let mut matched = Vec::new();
+    for (structure, features) in template.iter_with_features() {
+        if structure.name() != "video/x-raw"
+            || features.is_any()
+            || !features.contains(DMABUF_MEMORY_FEATURE)
+        {
+            continue;
+        }
+        if let Ok(single) = structure.get::<&str>("drm-format") {
+            if single == "AB24" || single.starts_with("AB24:") {
+                matched.push(single.to_string());
+            }
+        } else if let Ok(list) = structure.get::<gst::List>("drm-format") {
+            for val in list.iter() {
+                if let Ok(s) = val.get::<&str>() {
+                    if s == "AB24" || s.starts_with("AB24:") {
+                        matched.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    matched
+}
+
+/// Preference caps between `gldownload` and `vapostproc`:
+/// 1. 8-bit `AB24` DMABuf (matching `glshader`'s RGBA output),
+/// 2. any DMABuf format,
+/// 3. system memory fallback (for software GL like `llvmpipe` or cross-vendor
+///    GL/VA setups where DMABuf export is unavailable).
+pub(crate) fn gl_to_va_dmabuf_pref_caps(va_sink_template: Option<&gst::CapsRef>) -> gst::Caps {
+    let mut caps = gst::Caps::new_empty();
+    {
+        let caps_mut = caps.get_mut().expect("new caps are writable");
+        if let Some(template) = va_sink_template {
+            let ab24 = ab24_dmabuf_formats_from_template(template);
+            if ab24.len() == 1 {
+                caps_mut.append_structure_full(
+                    gst::Structure::builder("video/x-raw")
+                        .field("format", "DMA_DRM")
+                        .field("drm-format", &ab24[0])
+                        .build(),
+                    Some(gst::CapsFeatures::new([DMABUF_MEMORY_FEATURE])),
+                );
+            } else if ab24.len() > 1 {
+                let list = gst::List::from_iter(ab24.iter().map(|s| s.as_str().to_send_value()));
+                caps_mut.append_structure_full(
+                    gst::Structure::builder("video/x-raw")
+                        .field("format", "DMA_DRM")
+                        .field("drm-format", list)
+                        .build(),
+                    Some(gst::CapsFeatures::new([DMABUF_MEMORY_FEATURE])),
+                );
+            }
+        }
+        caps_mut.append_structure_full(
+            gst::Structure::new_empty("video/x-raw"),
+            Some(gst::CapsFeatures::new([DMABUF_MEMORY_FEATURE])),
+        );
+        caps_mut.append_structure(gst::Structure::new_empty("video/x-raw"));
+    }
+    caps
+}
+
+/// Capsfilter pinning `vapostproc`'s output to `memory:VAMemory`, so a
+/// downstream `videoconvert` stays in zero-copy passthrough into the VA/QSV
+/// encoder instead of pulling system memory ahead of `VAMemory`.
+fn va_memory_pin(name_prefix: &str) -> Result<gst::Element, String> {
+    let caps = gst::Caps::builder("video/x-raw")
+        .features([VA_MEMORY_FEATURE])
+        .build();
+    gst::ElementFactory::make("capsfilter")
+        .name(format!("{}_va_memory", name_prefix))
+        .property("caps", caps)
+        .build()
+        .map_err(|e| format!("capsfilter could not be created: {}", e))
+}
+
+/// Capsfilter preferring `AB24` DMABuf between `gldownload` and `vapostproc`,
+/// with an automatic system-memory fallback.
+fn gl_to_va_dmabuf_pref(name_prefix: &str) -> Result<gst::Element, String> {
+    let va_sink = factory_template(VA_POSTPROC_FACTORY, gst::PadDirection::Sink);
+    let caps = gl_to_va_dmabuf_pref_caps(va_sink.as_deref());
+    gst::ElementFactory::make("capsfilter")
+        .name(format!("{}_dmabuf_pref", name_prefix))
+        .property("caps", caps)
+        .build()
+        .map_err(|e| format!("capsfilter could not be created: {}", e))
+}
+
 /// True when `name` can be created from the registry.
 pub fn factory_available(name: &str) -> bool {
     gst::ElementFactory::find(name).is_some()
@@ -325,6 +458,14 @@ pub fn build_elements(
     for adapter in adapters {
         if *adapter == Adapter::SystemMemoryPin {
             elements.push(system_memory_pin(name_prefix)?);
+            continue;
+        }
+        if *adapter == Adapter::GlToVa {
+            elements.push(make(GL_SHADER_FACTORY, name_prefix)?);
+            elements.push(make(GL_DOWNLOAD_FACTORY, name_prefix)?);
+            elements.push(gl_to_va_dmabuf_pref(name_prefix)?);
+            elements.push(make(VA_POSTPROC_FACTORY, name_prefix)?);
+            elements.push(va_memory_pin(name_prefix)?);
             continue;
         }
         for factory in adapter.factories() {

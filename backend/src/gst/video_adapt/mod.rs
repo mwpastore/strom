@@ -20,6 +20,7 @@
 //! | [`Consumer::Accepts`] | raw video in GL memory only, consumer takes system-memory raw video | [`Adapter::GlDownload`] |
 //! | [`Consumer::Accepts`] | raw video in D3D12 or D3D11 memory only, consumer takes system-memory raw video and not that memory | [`Adapter::D3d12Download`] or [`Adapter::D3d11Download`] |
 //! | [`Consumer::Exactly`] | anything the consumer's caps take as it is | none |
+//! | [`Consumer::Exactly`] | raw video in GL memory only, consumer takes `memory:VAMemory` (and not GL memory), `glshader` + `gldownload` + `vapostproc` available and bridge DMABuf to that `VAMemory` | [`Adapter::GlToVa`] |
 //! | [`Consumer::Exactly`] | raw video in GL, CUDA, D3D12 or D3D11 memory only, which the consumer's caps leave out, consumer takes system-memory raw video | [`Adapter::GlDownload`], [`Adapter::CudaDownload`], [`Adapter::D3d12Download`] or [`Adapter::D3d11Download`], then [`Adapter::SystemMemoryPin`] |
 //! | [`Consumer::Exactly`] | as above, in a pixel format the download does not take | [`Refusal::NotDownloadable`] |
 //! | [`Consumer::Exactly`] | raw video in any other memory the consumer's caps leave out | [`Refusal::UnsupportedMemory`] |
@@ -172,12 +173,45 @@ pub fn decide(
 /// scaler: [`Adapter::sink_template`], or a stand-in in tests.
 type SinkTemplates<'a> = &'a dyn Fn(Adapter) -> Option<gst::Caps>;
 
+/// `vapostproc`'s `(sink, src)` pad templates, or a stand-in in tests.
+type VaPostProcTemplates<'a> = &'a dyn Fn() -> Option<(gst::Caps, gst::Caps)>;
+
+fn va_postproc_templates() -> Option<(gst::Caps, gst::Caps)> {
+    static TEMPLATES: std::sync::OnceLock<Option<(gst::Caps, gst::Caps)>> =
+        std::sync::OnceLock::new();
+    TEMPLATES
+        .get_or_init(|| {
+            let sink = factory_template(VA_POSTPROC_FACTORY, gst::PadDirection::Sink)?;
+            let src = factory_template(VA_POSTPROC_FACTORY, gst::PadDirection::Src)?;
+            Some((sink, src))
+        })
+        .clone()
+}
+
 /// [`decide`], with the adapters' sink templates from `templates`.
 fn decide_with(
     producer: &gst::CapsRef,
     consumer: Consumer<'_>,
     available: impl Fn(&str) -> bool,
     templates: SinkTemplates<'_>,
+) -> Result<Vec<Adapter>, Refusal> {
+    decide_with_va(
+        producer,
+        consumer,
+        available,
+        templates,
+        &va_postproc_templates,
+    )
+}
+
+/// [`decide_with`], with `vapostproc`'s templates also injectable for tests on
+/// hosts without a VA-API device.
+fn decide_with_va(
+    producer: &gst::CapsRef,
+    consumer: Consumer<'_>,
+    available: impl Fn(&str) -> bool,
+    templates: SinkTemplates<'_>,
+    va_templates: VaPostProcTemplates<'_>,
 ) -> Result<Vec<Adapter>, Refusal> {
     match consumer {
         Consumer::GlUpload(uploads) => {
@@ -219,6 +253,11 @@ fn decide_with(
             }
             if let Some(media) = offers_no_raw_video(producer) {
                 return Err(Refusal::NotRawVideo { media });
+            }
+            if offers_only(producer, GL_MEMORY_FEATURE)
+                && can_bridge_gl_to_va(producer, takes, &available, templates, va_templates)
+            {
+                return Ok(vec![Adapter::GlToVa]);
             }
             let download = if offers_only(producer, GL_MEMORY_FEATURE) {
                 Some(Adapter::GlDownload)
@@ -262,6 +301,35 @@ fn decide_with(
         }
         Consumer::OtherPipeline => Ok(Vec::new()),
     }
+}
+
+/// True when `producer` (GL memory) can be bridged into a `memory:VAMemory`
+/// consumer (`qsv*enc`, `va*enc`) via [`Adapter::GlToVa`] (`glshader !
+/// gldownload ! capsfilter ! vapostproc ! capsfilter(VAMemory)`).
+fn can_bridge_gl_to_va(
+    producer: &gst::CapsRef,
+    takes: &gst::CapsRef,
+    available: &impl Fn(&str) -> bool,
+    templates: SinkTemplates<'_>,
+    va_templates: VaPostProcTemplates<'_>,
+) -> bool {
+    let va_takes = in_memory(takes, Some(VA_MEMORY_FEATURE));
+    if va_takes.is_empty() {
+        return false;
+    }
+    if !Adapter::GlToVa.factories().iter().all(|f| available(f)) {
+        return false;
+    }
+    // `glshader` must take the incoming GL memory format (e.g. RGBA 2D).
+    if !templates(Adapter::GlToVa).is_some_and(|sink| producer.can_intersect(&sink)) {
+        return false;
+    }
+    let Some((va_sink, va_src)) = va_templates() else {
+        return false;
+    };
+    let va_accepts_dmabuf = !in_memory(&va_sink, Some(DMABUF_MEMORY_FEATURE)).is_empty();
+    let va_produces_wanted = in_memory(&va_src, Some(VA_MEMORY_FEATURE)).can_intersect(&va_takes);
+    va_accepts_dmabuf && va_produces_wanted
 }
 
 /// Scale and convert `producer` where it is, for an output that takes

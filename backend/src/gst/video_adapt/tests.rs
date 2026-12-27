@@ -768,6 +768,7 @@ fn every_adapter_is_listed_in_all() {
             | Adapter::VideoConvert
             | Adapter::VideoScale
             | Adapter::GlScale
+            | Adapter::GlToVa
             | Adapter::CudaScale
             | Adapter::D3d12Scale
             | Adapter::D3d11Scale
@@ -897,4 +898,128 @@ fn every_adapter_is_made_from_its_factory() {
     }
     assert_eq!(Adapter::D3d12Download.factory(), "d3d12download");
     assert_eq!(Adapter::D3d11Download.factory(), "d3d11download");
+}
+
+// --- GL-to-VAMemory zero-copy bridge (Adapter::GlToVa) ---------------
+
+fn mock_va_templates() -> Option<(gst::Caps, gst::Caps)> {
+    Some((
+        caps(
+            "video/x-raw(memory:VAMemory), format={ NV12, RGBA }; \
+             video/x-raw(memory:DMABuf), format=DMA_DRM, \
+             drm-format={ NV12:0x0100000000000009, AB24:0x0100000000000009, AR30:0x0100000000000009 }; \
+             video/x-raw, format={ NV12, RGBA }",
+        ),
+        caps(
+            "video/x-raw(memory:VAMemory), format={ NV12, RGBA }; \
+             video/x-raw, format={ NV12, RGBA }",
+        ),
+    ))
+}
+
+fn mock_glshader_sink(adapter: Adapter) -> Option<gst::Caps> {
+    if adapter == Adapter::GlToVa {
+        Some(caps(
+            "video/x-raw(memory:GLMemory), format=RGBA, texture-target=2D",
+        ))
+    } else {
+        adapter.sink_template().cloned()
+    }
+}
+
+/// A VA-API / Intel QSV encoder (`VAMemory` + system memory) fed GL RGBA
+/// frames bridges zero-copy through `Adapter::GlToVa` instead of downloading
+/// to system memory.
+#[test]
+fn exactly_gl_to_va_bridges_gl_rgba_into_va_encoder() {
+    let producer = caps(
+        "video/x-raw(memory:GLMemory), format=RGBA, width=1280, height=720, texture-target=2D",
+    );
+    let qsv = caps("video/x-raw(memory:VAMemory), format=NV12; video/x-raw, format=NV12");
+    assert_eq!(
+        decide_with_va(
+            &producer,
+            Consumer::Exactly(&qsv),
+            all,
+            &mock_glshader_sink,
+            &mock_va_templates,
+        ),
+        Ok(vec![Adapter::GlToVa])
+    );
+
+    // Without `vapostproc`, falls back to system-memory `gldownload`.
+    let no_va = |f: &str| f != VA_POSTPROC_FACTORY;
+    assert_eq!(
+        decide_with_va(
+            &producer,
+            Consumer::Exactly(&qsv),
+            no_va,
+            &mock_glshader_sink,
+            &mock_va_templates,
+        ),
+        Ok(vec![Adapter::GlDownload, Adapter::SystemMemoryPin])
+    );
+}
+
+/// Non-VA consumers (`x264enc`), consumers that already take GL memory, and
+/// GL formats `glshader` does not take directly (`NV12`) do not pick `GlToVa`.
+#[test]
+fn exactly_gl_to_va_skips_non_va_or_non_rgba_inputs() {
+    let gl_rgba = caps(
+        "video/x-raw(memory:GLMemory), format=RGBA, width=1280, height=720, texture-target=2D",
+    );
+    let gl_nv12 = caps(
+        "video/x-raw(memory:GLMemory), format=NV12, width=1280, height=720, texture-target=2D",
+    );
+    let qsv = caps("video/x-raw(memory:VAMemory), format=NV12; video/x-raw, format=NV12");
+    let sw = caps(SOFTWARE_ENCODER);
+
+    assert_eq!(
+        decide_with_va(
+            &gl_rgba,
+            Consumer::Exactly(&sw),
+            all,
+            &mock_glshader_sink,
+            &mock_va_templates,
+        ),
+        Ok(vec![Adapter::GlDownload, Adapter::SystemMemoryPin])
+    );
+    assert_eq!(
+        decide_with_va(
+            &gl_nv12,
+            Consumer::Exactly(&qsv),
+            all,
+            &mock_glshader_sink,
+            &mock_va_templates,
+        ),
+        Ok(vec![Adapter::GlDownload, Adapter::SystemMemoryPin])
+    );
+}
+
+/// Preference caps put `AB24` (8-bit RGBA) DMABuf first, any DMABuf second,
+/// and system memory last (so software GL like `llvmpipe` falls back cleanly
+/// instead of failing negotiation).
+#[test]
+fn exactly_gl_to_va_dmabuf_pref_orders_ab24_dmabuf_then_system_memory() {
+    let (va_sink, _) = mock_va_templates().unwrap();
+    let pref = gl_to_va_dmabuf_pref_caps(Some(&va_sink));
+    assert_eq!(pref.size(), 3, "{pref}");
+
+    assert!(pref.features(0).unwrap().contains(DMABUF_MEMORY_FEATURE));
+    assert_eq!(
+        pref.structure(0).unwrap().get::<&str>("format").unwrap(),
+        "DMA_DRM"
+    );
+    assert_eq!(
+        pref.structure(0)
+            .unwrap()
+            .get::<&str>("drm-format")
+            .unwrap(),
+        "AB24:0x0100000000000009"
+    );
+
+    assert!(pref.features(1).unwrap().contains(DMABUF_MEMORY_FEATURE));
+    assert!(!pref.structure(1).unwrap().has_field("drm-format"));
+
+    assert!(is_system_memory(pref.features(2).unwrap()));
 }

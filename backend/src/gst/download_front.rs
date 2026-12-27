@@ -710,4 +710,86 @@ mod tests {
             .expect("adapters")
             .is_empty());
     }
+
+    /// End-to-end hardware guard test: on a VA-API/QSV Linux host
+    /// (`qsvh264enc` + `vapostproc` + `glshader`), two `convert_front`
+    /// encoders behind a shared `tee` both splice `Adapter::GlToVa`, reach
+    /// `memory:VAMemory` at `qsvh264enc`, and finish cleanly without the
+    /// dual-`gldownload(DMABuf)` `tee` segfault.
+    #[test]
+    fn gl_memory_behind_tee_bridges_to_qsv_va_memory() {
+        let _ = gst::init();
+        if !video_adapt::factory_available("gltestsrc")
+            || !video_adapt::factory_available("qsvh264enc")
+            || !video_adapt::factory_available(video_adapt::VA_POSTPROC_FACTORY)
+            || !video_adapt::factory_available(video_adapt::GL_SHADER_FACTORY)
+        {
+            return;
+        }
+        let pipeline = gst::Pipeline::new();
+        let src = gst::ElementFactory::make("gltestsrc")
+            .property("num-buffers", 30i32)
+            .build()
+            .unwrap();
+        let gl_caps = gst::ElementFactory::make("capsfilter")
+            .property(
+                "caps",
+                caps("video/x-raw(memory:GLMemory), format=RGBA, width=320, height=180, framerate=30/1, texture-target=2D"),
+            )
+            .build()
+            .unwrap();
+        let tee = gst::ElementFactory::make("tee").build().unwrap();
+        pipeline.add_many([&src, &gl_caps, &tee]).unwrap();
+        gst::Element::link_many([&src, &gl_caps, &tee]).unwrap();
+
+        let mut encs = Vec::new();
+        for i in 0..2 {
+            let q = gst::ElementFactory::make("queue").build().unwrap();
+            let front = convert_front(
+                &format!("enc{i}:input"),
+                &format!("enc{i}:videoconvert"),
+                "Test QSV",
+            )
+            .unwrap();
+            let enc = gst::ElementFactory::make("qsvh264enc")
+                .property("bitrate", 1000u32)
+                .build()
+                .unwrap();
+            let sink = gst::ElementFactory::make("fakesink")
+                .property("sync", false)
+                .build()
+                .unwrap();
+            pipeline
+                .add_many([&q, &front.front, &front.convert, &enc, &sink])
+                .unwrap();
+            // Internal consumer chain first (as VideoEncBuilder does), then upstream link.
+            gst::Element::link_many([&front.front, &front.convert, &enc, &sink]).unwrap();
+            gst::Element::link_many([&tee, &q, &front.front]).unwrap();
+            encs.push(enc);
+        }
+
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let bus = pipeline.bus().unwrap();
+        for msg in bus.iter_timed(gst::ClockTime::from_seconds(15)) {
+            match msg.view() {
+                gst::MessageView::Eos(_) => break,
+                gst::MessageView::Error(e) => panic!("pipeline error: {}", e.error()),
+                _ => {}
+            }
+        }
+        for (i, enc) in encs.iter().enumerate() {
+            let negotiated = enc
+                .static_pad("sink")
+                .unwrap()
+                .current_caps()
+                .expect("encoder sink caps negotiated");
+            assert!(
+                negotiated
+                    .features(0)
+                    .is_some_and(|f| f.contains(video_adapt::VA_MEMORY_FEATURE)),
+                "encoder {i} did not negotiate memory:VAMemory: {negotiated}"
+            );
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
 }

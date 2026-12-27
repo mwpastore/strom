@@ -47,6 +47,31 @@ workaround can go once we move past that version.
 
 ## Video
 
+### `gldownload` exporting DMABuf behind a `tee` segfaults; `transform_caps` prefers `AR30` over `AB24`
+- **Seen on:** GStreamer 1.28.2, Mesa 26.2.4, Intel iHD 26.4.4, Intel Arc Pro B60 (Battlemage)
+  SR-IOV VF, `xe` kernel driver, Ubuntu 26.04.
+- **Symptom:**
+  1. Two `gldownload` elements exporting `memory:DMABuf` behind a single `tee` (each behind its
+     own `queue`, feeding `vapostproc`) reliably segfault (exit 139 on `queueN:src`).
+  2. Unconstrained `gldownload ! vapostproc` on an 8-bit `RGBA` GL texture negotiates 10-bit
+     `drm-format=AR30:0x0100000000000009` instead of 8-bit `AB24:0x0100000000000009` (higher
+     colour diff on SMPTE bars: 0.78 vs 0.33 mean abs diff; slower: 464 vs 495 fps; and
+     segfaulted behind the `glvideomixer` bin).
+- **Repro:**
+  `gst-launch-1.0 -f gltestsrc num-buffers=60 ! 'video/x-raw(memory:GLMemory),format=RGBA,width=1280,height=720,framerate=60/1,texture-target=2D' ! tee name=t t. ! queue ! gldownload ! 'video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=AB24:0x0100000000000009' ! vapostproc ! 'video/x-raw(memory:VAMemory)' ! fakesink t. ! queue ! gldownload ! 'video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=AB24:0x0100000000000009' ! vapostproc ! 'video/x-raw(memory:VAMemory)' ! fakesink`
+  (exits 139). Putting an identity `glshader` in front of each `gldownload` passes 600/600 frames.
+- **Hint:** observed in `GST_DEBUG=gldownloadelement:7`. Each `gldownload` proposes a foreign
+  DMABuf-backed GL pool (`<vapoolN:gldmabufpoolN>`) upstream (`gstgldownloadelement.c:1607`).
+  Behind a `tee`, upstream allocates from one branch's pool and hands those buffers to both
+  `gldownload` threads simultaneously. For `AR30`, `gst_gl_download_element_transform_caps`
+  (`gstgldownloadelement.c:1097`) emits all EGL-supported DRM formats in driver order (`AR30`
+  before `AB24`) regardless of the sink's 8-bit `RGBA` format.
+- **Tests:** `gst::video_adapt::tests::exactly_gl_to_va_*` (Strom isolates each `gldownload` with
+  an identity `glshader` and prefers `AB24` DMABuf from `vapostproc`'s template in
+  `Adapter::GlToVa`).
+- **Upstream:** not searched.
+- **Found in:** [Eyevinn/strom#1889](https://github.com/Eyevinn/strom/issues/1889)
+
 ### `videoscale`: borders are pink in YUV formats deeper than 8 bits
 - **Seen on:** GStreamer 1.28.8 (Windows MSI). Not seen on 1.26.10, but the trigger path
   was different there. 1.22 not checked.
